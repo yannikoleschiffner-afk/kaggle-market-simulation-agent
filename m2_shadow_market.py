@@ -1,3 +1,14 @@
+"""Market model (m2).
+
+get_marginal_price mirrors the environment's published price formula
+(market_price in kaggle_environments' kaggriculture.py): the price of the next
+unit at a given market inventory. tests/test_spec_conformance.py checks the
+two agree.
+
+ShadowMarket is a prototype for tracking the opponent's hidden shed from
+changes in market inventory and money, with a price projection and a timer
+for when the opponent's melons mature. The agent (main.py) does not use it.
+"""
 import math
 from typing import Dict, List, Any, Tuple
 from constants import MARKET_PARAMS, MARKET_I0, SHOPS, CROPS, ANIMALS
@@ -19,6 +30,7 @@ def _shape(func_name: str, x: float, T: float) -> float:
     return x / T
 
 def get_marginal_price(item: str, inventory: int) -> int:
+    """Price of the next unit of `item` when the market holds `inventory` units."""
     p = MARKET_PARAMS[item]
     base = p["base"]
     I0 = p["I0"]

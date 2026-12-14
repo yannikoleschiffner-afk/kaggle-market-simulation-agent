@@ -1,3 +1,10 @@
+"""Game-state helpers (m1).
+
+- demand_drain_rate: the town's daily consumption of each product.
+- scan_enemy: summary of the opponent's visible farm (crops, animals).
+- step: a one-step wrapper around the official environment (used in tests).
+- lint_actions: a pre-submit check that reports illegal actions on stderr.
+"""
 import copy
 import sys
 from typing import Dict, Any, List
@@ -28,15 +35,16 @@ def demand_drain_rate(obs: Dict[str, Any]) -> Dict[str, int]:
 
 
 def scan_enemy(obs: Dict[str, Any]) -> Dict[str, Any]:
-    """Adversarial recon: aggregate the opponent's public farm state.
+    """Summarise the opponent's visible farm.
 
-    The opponent's shed/inventories are hidden, but their entire grid (every
-    plant and animal) is visible in obs["farms"][1 - player]["tiles"]. This
-    infers their upcoming market actions:
+    The opponent's shed and inventories are hidden, but their whole grid
+    (every plant and animal) is visible in obs["farms"][1 - player]["tiles"],
+    which hints at what they will sell:
 
       * crops       -> {crop: tile_count}
       * near_mature -> {crop: count of plants within 1 day of first yield}
       * animals     -> {COW/SHEEP/GOOSE: placed count}
+      * plants      -> total number of plant tiles
     """
     opp = obs["farms"][1 - obs["player"]]
     day = obs["day"]
@@ -61,13 +69,22 @@ def scan_enemy(obs: Dict[str, Any]) -> Dict[str, Any]:
                 if a:
                     animals[a] = animals.get(a, 0) + 1
 
-    return {"crops": crops, "near_mature": near_mature, "animals": animals}
+    return {"crops": crops, "near_mature": near_mature, "animals": animals,
+            "plants": sum(crops.values())}
 
 
 def clone(obs: Dict[str, Any]) -> Dict[str, Any]:
     return copy.deepcopy(obs)
 
 def step(obs: Dict[str, Any], config: Dict[str, Any], my_actions: Dict[str, Any], opp_actions: Dict[str, Any] = None) -> Dict[str, Any]:
+    """Advance a copy of the game by one turn with the official engine.
+
+    This is not a re-implementation of the rules: it creates a fresh
+    kaggle_environments env, loads the given observation into it and calls
+    env.step. The agent itself does not call it; tests/test_m1_twin.py checks
+    that loading a mid-game observation this way reproduces the engine's own
+    next state.
+    """
     from kaggle_environments import make
     if opp_actions is None:
         opp_actions = {"farmer": ["PASS"]}

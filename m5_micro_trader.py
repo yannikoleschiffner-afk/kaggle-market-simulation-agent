@@ -1,3 +1,11 @@
+"""Sell-side trader (m5).
+
+Builds the market order list every turn (at most 10 orders): paced sales of
+animal products, premium crops and staples, fertiliser and surplus wheat,
+then the buys for the day's plan (seeds, animals, feed wheat, land, hires),
+queued after the sales. From ENDGAME_LIQUIDATE_DAY it switches to a
+staggered liquidation of the shed.
+"""
 from typing import Dict, Any, List, Set
 import math
 
@@ -6,13 +14,14 @@ from m1_state_core import scan_enemy
 from constants import (
     MARKET_I0, MARKET_PARAMS, ALL_RESOURCES,
     ENDGAME_LIQUIDATE_DAY, SHED_OVERFLOW_THRESHOLD,
-    SQUEEZE_PARAMS, CROPS
+    CROPS
 )
 
-# ── Tunable knobs (the evolve.py search space) ───────────────────────────────
-PACE_DIV = 4.0           # the sell pacing: the drain / this per turn
-WOOL_HOLD = 150          # the wool hold below this price (the d<25)
-WHEAT_RESERVE_MULT = 2.0 # the feed reserve = the mouths * this
+# ── Tunable parameters (part of the same tuning search space as in m3; the
+# genome can shift them) ──────────────────────────────────────────────────────
+PACE_DIV = 4.0           # sell pacing: daily town demand / PACE_DIV units per turn
+WOOL_HOLD = 150          # hold wool while its price is below this (before day 25)
+WHEAT_RESERVE_MULT = 2.0 # feed reserve = number of animals * this
 _BASE_KNOBS = {'PACE_DIV': PACE_DIV, 'WOOL_HOLD': WOOL_HOLD,
                'WHEAT_RESERVE_MULT': WHEAT_RESERVE_MULT}
 try:
@@ -23,30 +32,27 @@ except ImportError:
     _HAS_GENOME = False
 
 class MicroTrader:
-    def __init__(self, adversarial=False):
-        # Squeeze state machine per resource: DORMANT / ARMED / RELEASING / EXHAUSTED
-        self.squeeze_state = {r: 'DORMANT' for r in SQUEEZE_PARAMS['hinge_resources']}
-        self.squeeze_armed_day = {}
-        self.squeeze_projected_peak_day = {}
-        self.adversarial = adversarial
+    def __init__(self):
         self.trade_day = -1
         self.bought_cow = 0
         self.bought_sheep = 0
         self.bought_goose = 0
         self.bought_land = False
 
-    def compose_orders(self, obs: Dict[str, Any], shadow_market: Any, duals: Dict[str, float], intents: TurnIntents, hires_needed: int, decisions: Dict[str, Any]) -> List[List[Any]]:
+    def compose_orders(self, obs: Dict[str, Any], intents: TurnIntents, decisions: Dict[str, Any]) -> List[List[Any]]:
         global PACE_DIV, WOOL_HOLD, WHEAT_RESERVE_MULT
-        # The genome sell-side deltas: always recompute from the bases (the the
-        # no-leak pattern), applied per call.
+        # Genome deltas for the sell side. Always recomputed from the base
+        # values, so a change made in one call cannot leak into the next.
         if _HAS_GENOME:
             g = _genome_consult(obs["day"], 0, 0, obs["farms"][obs["player"]]["money"])
             PACE_DIV = max(1.5, min(8.0, _BASE_KNOBS['PACE_DIV'] + g.get('pace_delta', 0)))
             WOOL_HOLD = max(40, min(280, _BASE_KNOBS['WOOL_HOLD'] + g.get('wool_hold_delta', 0)))
             WHEAT_RESERVE_MULT = max(0.5, min(4.0, _BASE_KNOBS['WHEAT_RESERVE_MULT'] + g.get('wheat_reserve_delta', 0)))
-        # The RL's found insight: the mixed milk+yarn draws want the longer
-        # wool holds (the the kid19_g34's consistent +55-58 delta) — the the
-        # dual demand absorbs the bigger stock without the floor crash.
+        # Draws with at least two milk shops and two Yarn Stores: hold wool
+        # for a higher price (+55). The rule came out of earlier tuning
+        # experiments; the combined demand absorbs the larger stock without a
+        # price collapse. It is active whenever m6 imports, with or without
+        # a genome.
         if _HAS_GENOME:
             shops = obs['town']['unlocked_shops']
             milk_n = sum(1 for s in shops if s in ('PIZZA_SHOP', 'ICE_CREAM_SHOP', 'SMOOTHIE_SHOP'))
@@ -57,20 +63,21 @@ class MicroTrader:
         private_shed = obs["private"]["shed"]
         day = obs["day"]
         cash = obs["farms"][obs["player"]]["money"]
-        # Projected cash through the queue: the sells land first and fund the buys.
+        # Cash for the buy checks below (proceeds of this turn's sales are not counted).
         proj_cash = cash
 
         # Track which resources have been claimed by a handler this turn
         claimed: Set[str] = set()
 
         # =====================================================================
-        # Phase 0: ENDGAME LIQUIDATOR (day >= 28)
+        # Phase 0: ENDGAME LIQUIDATION (day >= ENDGAME_LIQUIDATE_DAY = 26)
         # =====================================================================
         if day >= ENDGAME_LIQUIDATE_DAY:
-            # Note: the animal SELL orders are invalid (the animals aren't in
-            # the market's PRODUCTS), so only the tradeable resources sell.
-            # The front-running ladder (the expert): the smooth drain from
-            # the d26 beats the joint d28 dump into the crashed market.
+            # Animals cannot be sold (they are not market PRODUCTS), so only
+            # the tradeable resources are listed. Each turn sells a fraction of
+            # the shed: a third on day 26, half on days 27 and 28, everything
+            # on day 29. Spreading the sales from day 26 avoids selling into a
+            # market that both players flood at the very end.
             if day == 26:
                 frac = 3
             elif day == 27:
@@ -86,8 +93,8 @@ class MicroTrader:
                     if qty > 0:
                         orders.append(["SELL", resource, qty])
                         claimed.add(resource)
-            # Keep hiring the hands: the final harvests + the pocket dumps still
-            # need the workers (the env fires everyone at midnight).
+            # Keep hiring: the final harvests and deliveries to the shed still
+            # need workers (the environment dismisses every hand at midnight).
             hires_target = decisions.get("hires", 0)
             total_hands = len(obs["farms"][obs["player"]]["hands"])
             while total_hands < hires_target and len(orders) < 10:
@@ -96,9 +103,9 @@ class MicroTrader:
             return orders[:10]
 
         # =====================================================================
-        # Phase 1: SELL-TO-FUND — continuous product dumps (winner pattern).
-        # Demand-aware: hold when the town has no shops for the resource (the
-        # dump would crash the price; the goods don't spoil in the shed).
+        # Phase 1: SELL TO FUND - continuous sales of animal products.
+        # Paced only while a shop in town buys the product. Without one, the
+        # product is left unclaimed here and the Phase 7 fallback sells it.
         # =====================================================================
         from m1_state_core import demand_drain_rate
         drain_map = demand_drain_rate(obs)
@@ -109,25 +116,28 @@ class MicroTrader:
             if held <= 0:
                 continue
             demand_ok = drain_map.get(resource, 1) >= 7
-            # The wool hold below $150 (the no-spoil good). Dumping into a
-            # crashed market locks in the floor; the drain recovers it by the
-            # endgame.
+            # Hold wool below WOOL_HOLD (it does not spoil). Selling into a
+            # crashed market locks in the low price; town demand lifts the
+            # price again before the endgame.
             price = obs["market"]["prices"].get(resource, 0)
-            # The preemptive defection: a big enemy flock means their wool is
-            # coming — sell ours FIRST into the still-pristine market instead
-            # of holding into the joint endgame dump (the Prisoner's Dilemma:
-            # the defector captures the premium tier, the holder gets the $1
-            # floor).
+            # Pre-emptive selling: a large opposing flock (8+ sheep) means
+            # their wool is coming, so sell ours first while the price is still
+            # high instead of holding into a joint endgame sale. This is a
+            # prisoner's dilemma: the first seller gets the high price, the
+            # one who holds may be left with the $1 floor.
             enemy_flock = resource == "WOOL" and enemy_sheep >= 8 and 10 <= day < 25
             if resource == "WOOL" and price < WOOL_HOLD and day < 25 and not enemy_flock:
                 claimed.add(resource)
                 continue
             if (demand_ok or day >= 26 or enemy_flock) and len(orders) < 10:
-                # The paced sell (the expert's +$21.5k): the AMM re-prices
-                # per unit, so the full dumps crash the glut curve. Sell the
-                # ~the town consumption per tick (the drain/4 turns) — the
-                # shed drains at the production rate, the price stays on the
-                # scarcity side. The endgame/dump states sell out.
+                # Paced selling: the market re-prices after every unit, so
+                # selling the whole stock at once pushes far down the glut
+                # side of the curve. Sell ceil(daily demand / PACE_DIV) units
+                # per turn (at least 2) instead, so the shed empties at about
+                # the production rate and the price stays near the scarcity
+                # side. (Estimated at about +21.5k per game when introduced.)
+                # In the endgame, or when pre-empting a large flock, sell
+                # everything.
                 if day >= 26 or enemy_flock:
                     qty = held
                 else:
@@ -136,7 +146,7 @@ class MicroTrader:
                 claimed.add(resource)
 
         # =====================================================================
-        # Phase 1.5: Melon dump timing (day 8-13 as they mature)
+        # Phase 1.5: Melon sales on days 8-13, as they mature
         # =====================================================================
         if day in [8, 9, 10, 11, 12, 13] and "MELON" not in claimed:
             shed_melons = private_shed.get("MELON", 0)
@@ -145,7 +155,9 @@ class MicroTrader:
                 claimed.add("MELON")
 
         # =====================================================================
-        # Phase 2: PACING CONTROLLER (premium goods)
+        # Phase 2: PACING CONTROLLER (premium crops)
+        # Sell about 5 units plus kappa times the distance of the market
+        # inventory below I0, capped per product.
         # =====================================================================
         kappa = 0.25
         for resource in ["STRAWBERRY", "MELON"]:
@@ -156,8 +168,8 @@ class MicroTrader:
                 continue
             inv = obs["market"]["inventory"].get(resource, MARKET_I0)
             diff = MARKET_I0 - inv
-            # The crash guard: when the shared market is glutted (both players
-            # flood the same harvest), hold rather than lock in the floor.
+            # Crash guard: when the shared market is glutted (both players sell
+            # the same harvest), hold rather than lock in a low price.
             price = obs["market"]["prices"].get(resource, 999)
             if resource == "STRAWBERRY" and price < 80 and day < 25 and my_shed < 60:
                 claimed.add(resource)
@@ -173,9 +185,9 @@ class MicroTrader:
                 claimed.add(resource)
 
         # =====================================================================
-        # Phase 2.5: the staples (the carrot/tomato). They sell AFTER the
-        # premium goods (the sequential clearing), but they MUST sell — the
-        # shed-held carrots/tomatoes were the unrealized endgame revenue.
+        # Phase 2.5: staples (carrot, tomato). They sell after the premium
+        # crops (orders clear in sequence), but they must sell: carrots and
+        # tomatoes left in the shed used to be unrealised revenue at the end.
         # =====================================================================
         for resource in ["CARROT", "TOMATO"]:
             if resource in claimed:
@@ -184,14 +196,14 @@ class MicroTrader:
             if held <= 0:
                 continue
             demand_ok = drain_map.get(resource, 1) >= 7
-            # Only the backlogs clear mid-game (the small holdings aren't worth
-            # the order slots that the herd buys + the premium sells need).
+            # Mid-game, only clear backlogs: small holdings are not worth the
+            # order slots that the animal buys and premium sales need.
             if held > 15 and (demand_ok or day >= 26) and len(orders) < 10:
                 orders.append(["SELL", resource, min(held, 10)])
                 claimed.add(resource)
 
         # =====================================================================
-        # Phase 3: FERTILIZER — sell the excess over the field reserve.
+        # Phase 3: FERTILIZER - sell the excess over a reserve for the field.
         # =====================================================================
         if "FERTILIZER" not in claimed:
             fert_held = private_shed.get("FERTILIZER", 0)
@@ -202,7 +214,7 @@ class MicroTrader:
                 claimed.add("FERTILIZER")
 
         # =====================================================================
-        # Phase 4: WHEAT — feed reserve + arbitrage (buy cheap, sell dear).
+        # Phase 4: WHEAT - keep a feed reserve, sell the surplus.
         # =====================================================================
         if "WHEAT" not in claimed:
             wheat_held = private_shed.get("WHEAT", 0)
@@ -218,9 +230,10 @@ class MicroTrader:
             daily_feed_need += private_shed.get("COW", 0) + private_shed.get("SHEEP", 0) + private_shed.get("GOOSE", 0)
             feed_reserve = daily_feed_need * 2
 
-            # The sell when the shed clears the 2-day feed buffer AND the price
-            # is decent — the harvest surplus must not sit until the endgame
-            # dump (the grown wheat is the ~$30-45 cash, not just the feed).
+            # Sell when the shed holds more than the 2-day feed buffer and the
+            # price is reasonable. The surplus should not sit until the
+            # endgame: home-grown wheat is worth about 30-45 in cash, not just
+            # feed.
             if wheat_held > feed_reserve + 6 and wheat_price >= 25 and day < 27:
                 excess = wheat_held - feed_reserve - 3
                 if excess > 0 and len(orders) < 10:
@@ -235,8 +248,8 @@ class MicroTrader:
                 claimed.add("WHEAT")  # hold for the feed reserve
 
         # =====================================================================
-        # Phase 5: BUYS funded by the queue's sell proceeds (any hour).
-        # The m3 sets the daily plan; the m5 executes the moment cash appears.
+        # Phase 5: BUYS, queued after the sales above (any hour).
+        # m3 sets the daily plan; m5 places the buys as soon as cash allows.
         # =====================================================================
         def cash_after(amount):
             nonlocal proj_cash
@@ -249,7 +262,7 @@ class MicroTrader:
             self.bought_goose = 0
             self.bought_land = False
 
-        # Seeds first — cheap and the growth engine.
+        # Seeds first: cheap, and they drive growth.
         seed_prices = {"MELON": 80, "WHEAT": 10, "STRAWBERRY": 100, "CARROT": 30, "TOMATO": 50}
         for crop, qty in intents.next_turn_seed_needs.items():
             already_have = obs["private"]["seeds"].get(crop, 0)
@@ -263,10 +276,10 @@ class MicroTrader:
                 orders.append(["BUY_SEED", crop, need])
                 cash_after(need * price)
 
-        # The animals: the m3's daily plan, bought the moment the cash appears.
-        # The early-game cash floor: the animal buys must leave the day's
-        # mandatory budget (the hires + the watering + the feed) intact — the
-        # d4 bankruptcies (the 99646243/99643963) come from the buys eating it.
+        # Animals: m3's daily plan, bought as soon as cash allows. Early-game
+        # cash floor: animal buys must leave the day's essential budget (hires
+        # and feed) intact. In earlier versions, buys that ate into it caused
+        # bankruptcies around day 4.
         day_reserve = 150 if obs["day"] <= 6 else 50
         plan_animal = decisions.get("buy_animal", {})
         want_cow = max(0, plan_animal.get("COW", 0) - self.bought_cow)
@@ -285,8 +298,9 @@ class MicroTrader:
                 self.bought_sheep += qty
 
         if len(orders) < 10:
-            # Wheat feed reserve top-up — covers the d0-3 window before the
-            # grown wheat harvests mature. Count the mouths + the planned buys.
+            # Top up the wheat feed reserve. This covers days 0-3, before the
+            # first home-grown wheat is harvested. Counts the animals already
+            # owned plus the ones bought this turn.
             daily_feed_need = 0
             for row in obs["farms"][obs["player"]]["tiles"]:
                 for t in row:
@@ -308,15 +322,15 @@ class MicroTrader:
                     orders.append(["BUY_PRODUCT", "WHEAT", need])
                     cash_after(cost)
 
-        # The goose hedge LAST: the feed wheat must be secured first (a goose
-        # starving the day-0 herd costs far more than the egg EV).
+        # Geese last: feed wheat comes first (a goose that leaves the day-0
+        # herd without feed costs far more than its expected egg income).
         if want_goose > 0 and proj_cash >= 300 + day_reserve and len(orders) < 10:
             qty = min(want_goose, 2)
             orders.append(["BUY_ANIMAL", "GOOSE", qty])
             cash_after(qty * 300)
             self.bought_goose += qty
 
-        # The land: once per unlock. Real prices: [1000, 2000, 4000].
+        # Land: at most one purchase per day. Prices: 1000, 2000, 4000.
         if decisions.get("buy_land", 0) and not self.bought_land and len(orders) < 10:
             n_extra = len(obs["farms"][obs["player"]]["unlocked_quadrants"]) - 1
             land_cost = [1000, 2000, 4000][min(2, max(0, n_extra))]
@@ -325,12 +339,13 @@ class MicroTrader:
                 cash_after(land_cost)
                 self.bought_land = True
 
-        # Fertilizer floor-sniping: REMOVED. The fertilizer has no town drain,
-        # so a crashed price never recovers — buying the dips just feeds the
-        # Phase-3 sell-back wash (measured: ~1125 units churned for ~0 net in
-        # the mirror games while burning the order slots + the shed space).
+        # Buying fertiliser at low prices was tried and removed. The town does
+        # not consume fertiliser, so a crashed price never recovers, and the
+        # buys were simply sold back in Phase 3 (about 1,125 units churned
+        # for roughly zero net in self-play, at the cost of order slots and
+        # shed space).
 
-        # Hires last (the fib burn must not starve the growth buys)
+        # Hires last (the Fibonacci wage bill must not crowd out the buys above)
         hires_target = decisions.get("hires", 0)
         total_hands = len(obs["farms"][obs["player"]]["hands"])
         while total_hands < hires_target and len(orders) < 10 and proj_cash > 0:
@@ -338,7 +353,7 @@ class MicroTrader:
             total_hands += 1
 
         # =====================================================================
-        # Phase 6: SHED OVERFLOW safety net
+        # Phase 6: SHED OVERFLOW safety net (sell the cheapest goods first)
         # =====================================================================
         total_shed = sum(private_shed.get(r, 0) for r in ALL_RESOURCES)
         if total_shed > SHED_OVERFLOW_THRESHOLD and len(orders) < 10:
@@ -359,7 +374,8 @@ class MicroTrader:
                     overflow -= sell_qty
 
         # =====================================================================
-        # Phase 7: DEFAULT-SELL (safety net — the un-brickable fallback)
+        # Phase 7: DEFAULT SELL (fallback: anything not handled above is sold,
+        # keeping a 2-day wheat feed reserve)
         # =====================================================================
         for resource in ALL_RESOURCES:
             if resource in claimed:

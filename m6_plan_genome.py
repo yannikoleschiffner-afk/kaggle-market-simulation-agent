@@ -1,22 +1,26 @@
-# The evolvable day-plan genome. The m3/m4/m5 consult this; the first matching
-# rule's actions override the hand-coded targets. The absent fields = the
-# fall through to the existing logic, so the genomes start as the current
-# strategy and drift freely from there.
+# Plan genome (m6): an optional set of condition-action rules that m3, m4 and
+# m5 consult. The first rule whose conditions match returns its actions, which
+# are applied as deltas on top of the default values. Fields a rule leaves out
+# fall through to the existing logic, so an empty genome is the hand-written
+# strategy.
 #
-# The rule format:
+# GLOBAL_GENOME is None in this repository, so consult() always returns {} and
+# the genome has no effect. During development it was set by an evolutionary
+# search before each game; that search code is not included here.
+#
+# Rule format:
 #   {'cond': {'day_lo': 0, 'day_hi': 9, 'milk_min': 2, 'yarn_min': None,
 #             'money_min': None, 'enemy_sheep_min': None, 'enemy_cows_min': None,
 #             'enemy_plants_min': None},
 #    'act':  {'hire_delta': 5, 'cow_delta': 0, 'sheep_delta': 11, ...}}
 
-GLOBAL_GENOME = None  # the set by the evolver before each game
-LAST_FIRED = -1       # the rule index that fired last (the for the credit assignment)
+GLOBAL_GENOME = None  # set by an external search before each game; None = off
+LAST_FIRED = -1       # index of the rule that matched last (for credit assignment)
 
 COND_FIELDS = ('day_lo', 'day_hi', 'milk_min', 'yarn_min', 'money_min',
                'enemy_sheep_min', 'enemy_cows_min', 'enemy_plants_min')
-# The deltas: the genome nudges the hand-coded baseline instead of the
-# replacing it — the safety nets survive the bad mutations. The 'land' stays
-# the absolute 0/1 flag.
+# Actions are deltas, so the built-in safety rules survive a bad rule; 'land'
+# is an absolute 0/1 flag.
 ACT_FIELDS = ('hire_delta', 'cow_delta', 'sheep_delta', 'goose_delta',
               'melon_delta', 'straw_delta', 'plantable_delta', 'land',
               'water_tier_delta', 'plant_tier_delta', 'build_tier_delta',

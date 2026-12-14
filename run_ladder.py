@@ -1,6 +1,12 @@
+"""Local ladder: the agent (main.py) against built-in and arena opponents.
+
+Each opponent is played on seeds 42-51, with the agent as player 0. For each
+opponent the script prints the record and the mean, minimum and maximum
+final-money margin (agent minus opponent). The built-in random opponent is not
+seeded, so its row varies between runs; all other rows are
+deterministic.
+"""
 from kaggle_environments import make
-import json
-import importlib
 
 def run_match(agent1, agent2, seed):
     env = make("kaggriculture", configuration={"episodeSteps": 720, "seed": seed}, debug=True)
@@ -37,6 +43,7 @@ def run_ladder():
         losses = 0
         ties = 0
         total_delta = 0
+        deltas = []
         
         for seed in seeds:
             try:
@@ -45,10 +52,12 @@ def run_ladder():
                 elif res == -1: losses += 1
                 else: ties += 1
                 total_delta += delta
+                deltas.append(delta)
             except Exception as e:
                 print(f"Error in match {our_agent} vs {opp} (seed {seed}): {e}")
                 
-        print(f"vs {opp:25s}: {wins}W - {losses}L - {ties}T (Avg Delta: {total_delta/len(seeds):.1f})")
+        spread = f", Min: {min(deltas):.0f}, Max: {max(deltas):.0f}" if deltas else ""
+        print(f"vs {opp:25s}: {wins}W - {losses}L - {ties}T (Avg Delta: {total_delta/len(seeds):.1f}{spread})")
 
 if __name__ == "__main__":
     run_ladder()

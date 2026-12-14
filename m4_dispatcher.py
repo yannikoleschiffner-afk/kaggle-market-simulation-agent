@@ -1,3 +1,11 @@
+"""Task dispatcher (m4).
+
+Every turn, scans the farm, builds a list of tasks (feed, water, harvest,
+care, collect fertiliser, build, place animals, plant, fertilise, clear weeds)
+with a priority tier each, and assigns one task per worker (the farmer and
+each hired hand). Animal visits are leased to one worker; field work follows
+per-quadrant routes recomputed every turn.
+"""
 from typing import Dict, Any, List, Tuple, Set
 from turn_intents import TurnIntents
 from constants import CROPS, ANIMALS
@@ -12,41 +20,41 @@ def manhattan(p1: Tuple[int, int], p2: Tuple[int, int]) -> int:
     return abs(p1[0] - p2[0]) + abs(p1[1] - p2[1])
 
 # ═══════════════════════════════════════════════════════════════════════════
-# STRICT TIERED PRIORITIES — no distance can cross tiers
+# STRICT PRIORITY TIERS: a task's cost is -priority * 1000 + distance, so
+# distance never lets a lower tier beat a higher one
 # ═══════════════════════════════════════════════════════════════════════════
-TIER_FEED             = 100   # Tier 1: Survival — animals escape if unfed 2 days
-TIER_CRITICAL_WATER   = 95    # Tier 1: Plants become weeds if unwatered 2 days
-TIER_COLLECT_FERT     = 91    # Tier 2: Daily fertilizer ($100/animal, lost if uncollected)
-TIER_WATER            = 84    # Tier 3: Routine watering — must outrank the harvests
-TIER_WATER_SKIP       = 72    # Tier 4: Survival-only watering (the non-bonus /
-                              # non-production days) — filler work; the yield
-                              # never suffers (the expert's intermittent
-                              # watering: the half the field every other day).
-TIER_HARVEST_ANIMAL   = 82    # Tier 3: Milk/wool/egg extraction
-TIER_HARVEST          = 80    # Tier 3: Crop extraction
-TIER_BUILD            = 80    # Tier 3: Build structures — the shed-animals wait
-                              # on the build; ties the harvest. The measured:
-                              # the live games +46k/+38k with the 80 (the
-                              # placements stall at the 78-79).
-TIER_PLACE_ANIMAL     = 80    # Tier 3: Place animals into structures
-TIER_FERTILIZE        = 83    # Tier 4: Yield doubler (production-timed)
-TIER_PLANT            = 70    # Tier 5: Growth — instantiate new seeds
-# The early-game plant priority (the d0-6 only): the winner executes the
-# 13 plant + 13 water lockstep on the d0 (the distill data); our 70-tier
-# plantings get squeezed out by the feeds/builds. The high tier early, the
-# 70 after the d6 (the global boost crashed the mid-game harvests before).
+TIER_FEED             = 100   # Tier 1: survival - animals escape if unfed for 2 days
+                              # (+30 once an animal has already missed a day)
+TIER_CRITICAL_WATER   = 95    # Tier 1: plants become weeds if unwatered for 2 days
+TIER_COLLECT_FERT     = 91    # Tier 2: daily fertiliser (worth about 100 per animal)
+TIER_WATER            = 84    # Tier 3: watering inside a crop's yield window;
+                              # ranks above harvests
+TIER_WATER_SKIP       = 72    # Tier 4: survival-only watering outside the
+                              # yield window (non-production days). Filler
+                              # work, ranked below harvests; it keeps the plant
+                              # alive without affecting yield.
+TIER_HARVEST_ANIMAL   = 82    # Tier 3: collect milk, wool, eggs
+TIER_HARVEST          = 80    # Tier 3: harvest crops
+TIER_BUILD            = 80    # Tier 3: build structures. Animals in the shed
+                              # wait for this, so it ties with harvests; at
+                              # 78-79 the placements stalled in live games.
+TIER_PLACE_ANIMAL     = 80    # Tier 3: place animals into structures
+TIER_FERTILIZE        = 83    # Tier 4: doubles production yield while it lasts
+TIER_PLANT            = 70    # Tier 5: plant new seeds
+# Early planting priority (days 0-6 only). A top agent's replay shows 13
+# plantings and 13 waterings on day 0, while our 70-tier planting was crowded
+# out by feeding and building. So: a high tier early and 70 after day 6
+# (raising it for the whole game hurt mid-game harvests).
 TIER_PLANT_EARLY      = 79
-TIER_CARE             = 90    # Tier 2.5: +1 yield on the next production (the
-                              # ~$67/action for the sheep) — above the water,
-                              # below the collect (the ~$100/day). The winner's
-                              # wool volume (the 304 vs our 139) is the care
-                              # uptime.
-TIER_CLEAR_WEED       = 65    # Tier 6: Weed removal
+TIER_CARE             = 90    # Tier 2.5: +1 yield on the next production (about
+                              # 67 per action for sheep); above watering, below
+                              # fertiliser collection (about 100 per day). A top
+                              # agent sold 304 units of wool against our 139;
+                              # the gap was put down to care uptime.
+TIER_CLEAR_WEED       = 65    # Tier 6: weed removal
 
-# The genome-adjustable tiers: the deltas (the the m6 rule actions) shift
-# these around the saved bases — the evolution can re-balance the worker
-# allocation (the the "is the dispatch suboptimal" question) without the
-# touching the structural tiers (the the feed/critical/survival ones).
+# Tiers the genome may shift (by deltas from these base values). The
+# survival tiers (feed, critical water) are not adjustable.
 _BASE_TIERS = {
     'water': TIER_WATER, 'water_skip': TIER_WATER_SKIP,
     'plant': TIER_PLANT, 'plant_early': TIER_PLANT_EARLY,
@@ -70,10 +78,12 @@ def get_sector(x, y):
     if x < 5 and y >= 5: return "SW"
     return "SE"
 
-# The load-aware sector assignment (the forensics fix): the workers quota'd by
-# the planted-field load per quadrant, the min-2 floor, the incremental hires.
+# Load-aware sector assignment: workers are allocated to quadrants in
+# proportion to the planted tiles in each, with a floor of 1-2 per quadrant;
+# hands hired mid-day go to the least-staffed quadrant.
 LOAD_AWARE_SECTORS = True
-# The sector-route following (the load-balanced nearest-neighbour partition).
+# Route following: each quadrant's field tiles are split among its workers as
+# load-balanced nearest-neighbour paths.
 ROUTES_ON = True
 
 def pos_in_sector(x, y, sector):
@@ -84,7 +94,7 @@ def pos_in_sector(x, y, sector):
     return False
 
 def _sector_tile_list(sector):
-    """The row-major snake path through the quadrant (the continuous sweep)."""
+    """Row-major snake path through the quadrant (a continuous sweep)."""
     if sector == "NW":
         ys, xs = range(5), range(5)
     elif sector == "NE":
@@ -104,7 +114,7 @@ def _sector_tile_list(sector):
 
 SECTOR_TILE_LISTS = {s: _sector_tile_list(s) for s in ("NW", "NE", "SW", "SE")}
 
-# Animal maintenance ops — the lease system handles these.
+# Animal maintenance operations; handled by the per-worker animal lease.
 ANIMAL_MAINT_OPS = {"FEED", "CARE", "COLLECT_FERTILIZER", "HARVEST_ANIMAL"}
 
 class MultiAgentDispatcher:
@@ -119,15 +129,13 @@ class MultiAgentDispatcher:
         self.worker_route = {}    # worker_idx -> [pos, pos, ...] local task chain
         self.routes = {}          # worker_idx -> [pos, ...] the midnight route
         self.route_idx = {}       # worker_idx -> the position in the route
-        self.pass_reasons = []    # debug: (day, hour, task_or_None, n_tasks) per PASS
         self.cross_lease = {}     # worker_idx -> (op, pos) committed cross-sector task
-        self.quota_log = []       # debug: (day, tuple(sorted(quotas)))
-        self.sector_load = {}     # quadrant -> the stored field load (for the mid-day fills)
+        self.sector_load = {}     # quadrant -> stored field load (for mid-day hires)
 
     def _formulate_routes(self, agents, tasks, unlocked):
-        """The midnight route solver: partition each sector's field tiles among
-        its workers as the contiguous nearest-neighbour paths (the critical
-        tiles first)."""
+        """Route builder: partition each sector's field tiles among its
+        workers as contiguous nearest-neighbour paths (highest-priority tiles
+        assigned first)."""
         by_sector = {}
         for i, pos in enumerate(agents):
             role = self.worker_sectors.get(i, "NW")
@@ -176,9 +184,10 @@ class MultiAgentDispatcher:
                 self.route_idx[w] = 0
 
     def _is_shed_adjacent(self, pos):
-        # The env only accepts PICKUP/DROP on the four exact shed tiles, not
-        # the ring around them — the manhattan<=1 version had the workers
-        # stuck in the failing pickup loops (the 40+ pickups/day).
+        # The environment only accepts PICKUP/DROP on the four shed tiles
+        # themselves, not on the ring around them. An earlier version that
+        # used Manhattan distance <= 1 left workers stuck in failing pickup
+        # loops (40+ failed pickups per day).
         return pos in SHED_SET
 
     def is_unlocked(self, x, y, unlocked):
@@ -200,10 +209,10 @@ class MultiAgentDispatcher:
             return ["SOUTH"] if dy > 0 else ["NORTH"] if dy < 0 else ["PASS"]
 
     def _assign_sectors_plain(self, agents, unlocked_quads, load=None):
-        """Every agent gets a home quadrant; animal work floats above sectors.
-        The quotas follow the field load per quadrant (the stranded-task
-        forensics: the even split idles the workers in the light sectors while
-        the loaded sectors overflow); the min-1 floor keeps the coverage."""
+        """Give every worker a home quadrant; animal work ignores quadrants.
+        Quotas follow the field load per quadrant (an even split left workers
+        idle in light quadrants while loaded quadrants fell behind); a floor
+        of at least one worker per quadrant keeps every quadrant covered."""
         self.worker_sectors = {}
         quads = list(unlocked_quads)
         if not quads:
@@ -265,10 +274,9 @@ class MultiAgentDispatcher:
         unlocked = farm.get("unlocked_quadrants", ["NW"])
         tiles = farm["tiles"]
 
-        # The genome tier deltas: the re-balance the worker allocation each
-        # call. ALWAYS recompute from the bases (the the no-genome call resets
-        # to them) — otherwise the mutated tiers leak into the next game in
-        # the same worker process.
+        # Genome tier deltas. Always recomputed from the base values (with no
+        # genome they reset to the bases); otherwise changed tiers would leak
+        # into the next game run in the same process.
         enemy_info = {'sheep': 0, 'cows': 0, 'plants': 0}
         for y in range(10):
             for x in range(10):
@@ -293,7 +301,7 @@ class MultiAgentDispatcher:
         tasks = []
         intents = TurnIntents()
 
-        # Refill plant queue: at hour 0, and also when empty (instant replanting)
+        # Refill the plant queue at hour 0, and whenever it is empty (replant at once)
         if obs["hour"] == 0 or len(self.plant_queue) == 0:
             for c, qty in decisions.get("plant", {}).items():
                 already = self.plant_queue.count(c)
@@ -340,20 +348,21 @@ class MultiAgentDispatcher:
                         if hit_max or mature or endgame_dump or overripe:
                             tasks.append({"op": "HARVEST", "pos": (x, y), "priority": TIER_HARVEST})
                         elif not is_watered:
-                            # Check if this is CRITICAL (unwatered yesterday too).
-                            # The evening sweep: the dying tiles get the near-top
-                            # priority once the morning animal wave is done.
+                            # Critical if it was also unwatered yesterday. From
+                            # 15:00 these tiles get a further +4, once the
+                            # morning animal work is done.
                             consecutive = tile.get("consecutive_unwatered", 0)
                             if consecutive >= 1:
                                 prio = TIER_CRITICAL_WATER + (4 if obs["hour"] >= 15 else 0)
                             else:
-                                # The intermittent watering (the expert's density
-                                # unlock): the yield only responds to water in
-                                # specific windows — the one-time crops in
-                                # [(max_yield_day+1)//2, max_yield_day], the
-                                # ongoing crops on their production days. The
-                                # other days the water is the pure survival —
-                                # it drops below the harvests and the plants.
+                                # Intermittent watering: watering is treated as
+                                # yield-relevant only in specific windows, for
+                                # one-time crops days [(max_yield_day+1)//2,
+                                # max_yield_day] after planting, for recurring
+                                # crops their production days. On other days it
+                                # only keeps the plant alive, so it ranks below
+                                # harvests (TIER_WATER_SKIP). This lets a fixed
+                                # crew look after a denser field.
                                 ongoing = c_data.get("ongoing", False)
                                 if ongoing:
                                     prod = (age_days + 1 - c_data["first_yield_day"])
@@ -373,9 +382,10 @@ class MultiAgentDispatcher:
                               and tile.get("fertilized_until_day", -1) < obs["day"]
                               and age_days >= c_data.get("first_yield_day", 10) - 4
                               and system_fert > 0):
-                            # Production-timed fertilize: doubles the yield (2 vs 1)
-                            # on the upcoming scheduled productions. Re-applied
-                            # every ~3 days from 4 days before the first yield.
+                            # Production-timed fertilising: doubles the yield (2
+                            # instead of 1) of upcoming productions. Applied from
+                            # 4 days before the first yield, again whenever it
+                            # has expired.
                             tasks.append({"op": "FERTILIZE", "pos": (x, y), "priority": TIER_FERTILIZE})
                             system_fert -= 1
 
@@ -391,7 +401,7 @@ class MultiAgentDispatcher:
                             if tile.get("fertilizer_available"):
                                 tasks.append({"op": "COLLECT_FERTILIZER", "pos": (x, y), "priority": TIER_COLLECT_FERT})
                             if not tile.get("cared_today", False) and tile.get("fed_today", False):
-                                # CARE only if already fed today (expert: unfed care = wasted action)
+                                # CARE only if already fed today (care on an unfed animal is wasted)
                                 tasks.append({"op": "CARE", "pos": (x, y), "priority": TIER_CARE})
                         else:
                             if system_animals["GOOSE"] > 0:
@@ -425,7 +435,7 @@ class MultiAgentDispatcher:
                     elif kind == "WEED":
                         tasks.append({"op": "CLEAR", "pos": (x, y), "priority": TIER_CLEAR_WEED})
 
-        # ── Build structures: pastures shed-adjacent, coops on shed ring ──
+        # ── Build structures on the empty tiles closest to the shed ──
         needed_pastures = system_animals["COW"] + system_animals["SHEEP"]
         needed_coops = system_animals["GOOSE"]
 
@@ -463,7 +473,7 @@ class MultiAgentDispatcher:
 
         return sorted(tasks, key=lambda t: t["priority"], reverse=True), intents
 
-    def dispatch(self, obs, duals, decisions):
+    def dispatch(self, obs, decisions):
         tasks, intents = self.generate_tasks(obs, decisions)
         farm = obs["farms"][obs["player"]]
         farmer_pos = tuple(farm["farmer"])
@@ -473,9 +483,9 @@ class MultiAgentDispatcher:
         unlocked = farm.get("unlocked_quadrants", ["NW"])
         if LOAD_AWARE_SECTORS and (obs.get("hour", 0) == 0 or not self.worker_sectors \
                 or set(self.worker_sectors.values()) != set(unlocked)):
-            # The load = the PLANTED field tiles per quadrant (the stable
-            # day-scale load; the current-turn tasks are the hour-scale and
-            # made the assignment thrash / strand the fresh plantings).
+            # Load = planted field tiles per quadrant. This is stable over a
+            # day; using the current turn's tasks instead made the assignment
+            # change every hour and stranded fresh plantings.
             field_load = {q: 0 for q in unlocked}
             for y in range(10):
                 for x in range(10):
@@ -485,20 +495,18 @@ class MultiAgentDispatcher:
                             if pos_in_sector(x, y, q):
                                 field_load[q] += 1
                                 break
-            # The NW hosts the shed (the pickups/drops for every worker) — a
-            # small fixed load on top of the field tiles.
+            # NW contains the shed (pickups and drops for every worker), so it
+            # gets a small fixed load on top of its field tiles.
             field_load["NW"] = field_load.get("NW", 0) + 1
             self.sector_load = dict(field_load)
             self._assign_sectors_plain(agents, unlocked, field_load)
-            self.quota_log.append((obs["day"],
-                                   tuple(sorted((q, list(self.worker_sectors.values()).count(q)) for q in unlocked))))
         elif not LOAD_AWARE_SECTORS:
-            # The legacy every-turn even split (the baseline for the A/B).
+            # Earlier even split, recomputed every turn (kept as the A/B baseline).
             self._assign_sectors_plain(agents, unlocked)
         else:
-            # The mid-day hires: assign the new workers to the least-staffed
-            # sector (the incremental — no reshuffling; the load-proportional
-            # fills measured worse on the contested games).
+            # Hands hired mid-day go to the least-staffed quadrant, without
+            # reshuffling the others (a load-proportional fill measured worse
+            # in contested games).
             for wi in range(len(agents)):
                 if wi not in self.worker_sectors:
                     self.worker_sectors[wi] = min(
@@ -544,9 +552,10 @@ class MultiAgentDispatcher:
             leased = self.worker_animal.get(i) is not None
 
             # ── Inventory management ──
-            # The env auto-drops the inventories at midnight; the m5 sells the
-            # shed goods the next morning. Only the FINAL day needs the manual
-            # dump (so the day-29 sells can move the goods before the end).
+            # The environment empties worker inventories into the shed at
+            # midnight and m5 sells from the shed the next morning. Only on the
+            # final day do workers drop goods manually, so that day-29 sales
+            # can still include them.
             if day >= 29 and (carried_wheat > 0 or carried_products > 0):
                 if at_shed_ring:
                     actions.append(["DROP", "WHEAT", carried_wheat] if carried_wheat > 0 else ["DROP", "MILK", 1])
@@ -558,10 +567,9 @@ class MultiAgentDispatcher:
             best_task_idx = None
             best_cost = float('inf')
 
-            # 0. Multi-turn task lease (placements/builds/fertilize/cross-sector
-            # sweeps): finish what we started — without this, the pickup+walk
-            # tasks get re-claimed by a new worker every turn (the pickups
-            # thrash).
+            # 0. Multi-turn task lease (placements, builds, fertilising):
+            # finish what was started. Without it, pickup-and-walk tasks were
+            # re-claimed by a different worker every turn.
             tlease = self.worker_task.get(i)
             if tlease is not None:
                 t_op, t_pos = tlease
@@ -598,7 +606,7 @@ class MultiAgentDispatcher:
                     self.worker_animal[i] = None
                     best_cost = float('inf')
 
-            # 2. Claim: pick up a new animal visit (one animal per worker).
+            # 2. Claim: start a new animal visit (one animal per worker).
             if best_task is None:
                 candidates = []
                 for tile, tlist in animal_needs.items():
@@ -620,9 +628,9 @@ class MultiAgentDispatcher:
                     d = manhattan(a_pos, tile)
                     # FEED needs win ties; danger FEEDs (130) outrank everything.
                     cost = -(best_p * 1000) + d
-                    # The escape-deadline triage: a danger feed this worker
-                    # cannot reach (the shed pickup + the walk + the feed)
-                    # before the midnight is doomed — the walk saves nothing.
+                    # Deadline triage: if this worker cannot fetch wheat, walk
+                    # there and feed before midnight, the animal escapes anyway,
+                    # so the walk is not worth it.
                     if (has_feed and best_p >= TIER_FEED + 30
                             and dist_to_shed + d + 2 > (24 - hour)):
                         cost += 15000
@@ -642,14 +650,12 @@ class MultiAgentDispatcher:
                             best_task = t
                             best_task_idx = t_idx
 
-            # 3. Field work in the home sector: the sector-route following.
-            # The route is the load-balanced nearest-neighbour partition of
-            # the sector's tiles (the formulate), so each worker's the
-            # assigned the contiguous sub-path — the no fighting over the
-            # same tiles and the no cross-sector hops. The expert's rigid
-            # cluster partition: the route advances past the dead/claimed
-            # tiles each turn with NO greedy escape (the escape was the
-            # residual cross-cluster pollution).
+            # 3. Field work in the home quadrant, following the route. Each
+            # worker owns a contiguous sub-path of its quadrant's tiles, so
+            # workers do not compete for the same tiles or cross quadrants.
+            # The route advances past finished or claimed tiles; if the next
+            # route tile is more than 4 steps away, the worker falls back to
+            # the nearest highest-priority task in its own quadrant.
             if best_task is None:
                 route = self.routes.get(i, []) if ROUTES_ON else []
                 ri = self.route_idx.get(i, 0)
@@ -685,20 +691,19 @@ class MultiAgentDispatcher:
                     build_op = t["op"] in {"BUILD_PASTURE", "BUILD_COOP", "PLACE_ANIMAL"}
                     if t["op"] == "PLANT" and local_seeds.get(t.get("crop", ""), 0) == 0:
                         continue
-                    # The pocket-flow: the fert-less workers skip the FERTILIZE
-                    # (no shed round-trips); the carriers apply their pocket
-                    # fert directly (the advisor's one-stage pipeline).
+                    # Only workers already carrying fertiliser take FERTILIZE
+                    # tasks from the field list, which avoids extra trips to
+                    # the shed.
                     if t["op"] == "FERTILIZE" and inv.get("FERTILIZER", 0) == 0:
                         continue
                     if not in_sector and not (near_shed and build_op):
                         continue
                     dist = manhattan(a_pos, (tx, ty))
                     cost = -(t["priority"] * 1000) + dist
-                    # The deadline-aware triage: a critical tile this worker
-                    # cannot reach before the midnight is already doomed — the
-                    # walk saves nothing, so it drops below the ordinary work.
-                    # (The advisor's slack test: the reachable criticals win;
-                    # the doomed ones stop stealing the workers' days.)
+                    # Deadline triage: a critical tile this worker cannot
+                    # reach before midnight is lost anyway, so it drops below
+                    # ordinary work. Reachable critical tiles still come
+                    # first.
                     if (t["op"] == "WATER" and t["priority"] >= TIER_CRITICAL_WATER
                             and dist + 1 > (24 - hour)):
                         cost += 15000
@@ -708,8 +713,6 @@ class MultiAgentDispatcher:
                         best_task_idx = t_idx
 
             if best_task is None:
-                self.pass_reasons.append((obs["day"], obs["hour"], None, len(tasks),
-                                          tuple(sorted(set(t["op"] for t in tasks)))))
                 actions.append(["PASS"])
                 continue
 
@@ -769,7 +772,6 @@ class MultiAgentDispatcher:
 
             if not action:
                 action = ["PASS"]
-                self.pass_reasons.append((obs["day"], obs["hour"], best_task, len(tasks)))
             actions.append(action)
 
         farmer_action = actions[0] if actions else ["PASS"]

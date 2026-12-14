@@ -1,3 +1,6 @@
+"""Game constants, copied from the official environment
+(kaggle_environments/envs/kaggriculture/kaggriculture.py, kaggle-environments
+1.32.7). tests/test_spec_conformance.py checks that they still match."""
 from typing import Dict, Any
 
 MARKET_I0 = 10000
@@ -39,38 +42,12 @@ ANIMALS = {
     'SHEEP': {'cost': 500, 'structure': 'PASTURE', 'first_yield_day': 6, 'interval': 3, 'max_held': 6, 'product': 'WOOL'}
 }
 
-# §3.6 Planting/purchase cutoff table (bank-by-day-29 constraint)
-CUTOFF_DAYS = {
-    'WHEAT': 25,
-    'CARROT': 26,
-    'MELON': 19, # 21 if fertilizer on hand
-    'TOMATO': 18, # full, 21 partial
-    'STRAWBERRY': 13, # full, 19 first-yield-only
-    'GOOSE': 26,
-    'COW': 17,
-    'SHEEP': 19, # demand-conditional
-}
-
 # All tradeable resources (everything that can be in the shed and sold)
 ALL_RESOURCES = ['WHEAT', 'CARROT', 'TOMATO', 'STRAWBERRY', 'MELON', 'EGG', 'MILK', 'WOOL', 'FERTILIZER']
 
-# Squeeze manager parameters (§4.5)
-SQUEEZE_PARAMS = {
-    'u_arm': 1.0,         # projected u threshold to arm
-    'u_disarm': 0.85,     # projected u threshold to disarm
-    'u_trigger': 1.15,    # actual u threshold to start releasing
-    'release_floor_frac': 0.5,  # release floor as fraction of target
-    'ttl_extra_days': 2,  # extra days before forced disarm
-    'min_shed_arm': 15,   # minimum shed + inbound to arm
-    'max_price_walk': 0.2, # max intra-turn price walk (20%)
-    'hinge_resources': ['CARROT', 'TOMATO', 'EGG'],  # squeeze-eligible
-    'wheat_feed_reserve_days': 3,  # days of feed reserve for wheat
-    'wheat_corner_price': 45,  # wheat corner hold price
-}
-
 # Endgame / overflow constants
-ENDGAME_LIQUIDATE_DAY = 26  # day >= this → sell everything
-SHED_OVERFLOW_THRESHOLD = 95  # shed projected > this → sell overflow
+ENDGAME_LIQUIDATE_DAY = 26  # from this day m5 liquidates the shed in stages (all of it on day 29)
+SHED_OVERFLOW_THRESHOLD = 95  # shed above this -> sell the excess, cheapest goods first
 
 def get_tile(farm: Dict[str, Any], x: int, y: int):
     """Safe accessor for tiles. Corrects the x, y vs y, x confusion."""
